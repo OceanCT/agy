@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Portable launcher for the unmodified Antigravity CLI."""
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent
+
+
+def main():
+    native = ROOT / "bin/agy-native"
+    if not native.is_file():
+        raise ValueError("Native binary missing. Download the full release package and run install.py.")
+    args = sys.argv[1:]
+    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")
+    if args in (["--version"], ["--help"], ["-h"]):
+        return subprocess.call([str(native), *args], env=env)
+    config_path = Path(os.environ.get("AGY_CONFIG_FILE", "~/.config/agy/config.json")).expanduser()
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    mode = config.get("mode", "native")
+    if mode not in ("native", "gemini", "manager"):
+        raise ValueError("config mode must be native, gemini, or manager")
+    browser_bin = str(ROOT / "lib/agy-browser-bin")
+    real_npx = shutil.which("npx", path=env.get("PATH", ""))
+    if real_npx:
+        env["AGY_REAL_NPX"] = real_npx
+        env["PATH"] = browser_bin + os.pathsep + env.get("PATH", "")
+    if mode == "native":
+        return subprocess.call([str(native), *args], env=env)
+    key_file = config.get("api_key_file")
+    key = os.environ.get("GEMINI_API_KEY", "")
+    if key_file:
+        key_path = Path(key_file).expanduser()
+        if not key_path.is_absolute():
+            key_path = config_path.parent / key_path
+        key = key_path.read_text().strip()
+    if not key:
+        raise ValueError("Set api_key_file in config.json or export GEMINI_API_KEY with your own key.")
+    upstream = config.get("base_url", "http://127.0.0.1:8045" if mode == "manager"
+                          else "https://generativelanguage.googleapis.com").rstrip("/")
+    parsed = urllib.parse.urlsplit(upstream)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("base_url must be an http(s) service URL without credentials, query, or fragment")
+    if parsed.path and parsed.path != "/":
+        raise ValueError("base_url must be the service root, without /v1 or /v1beta")
+    settings = {"modelProvider": "gemini"}
+    if config.get("model"):
+        settings["model"] = config["model"]
+    args = ["--settings", json.dumps(settings), *args]
+    env.pop("AGY_ADC_AUTH", None)
+    env["GEMINI_API_KEY"] = key
+    env["GOOGLE_GEMINI_BASE_URL"] = upstream
+    for name in ("NO_PROXY", "no_proxy"):
+        entries = [entry for entry in env.get(name, "").split(",") if entry]
+        env[name] = ",".join(dict.fromkeys([*entries, "127.0.0.1", "localhost", "::1"]))
+    if mode == "gemini":
+        return subprocess.call([str(native), *args], env=env)
+    python = ROOT / "venv/bin/python"
+    if not python.is_file():
+        raise ValueError("Manager mode needs dependencies. Run install.py without --native-only.")
+    proxy_key = secrets.token_urlsafe(32)
+    proxy_env = dict(env, AGY_UPSTREAM_URL=upstream, AGY_UPSTREAM_KEY=key,
+                     AGY_PROXY_KEY=proxy_key,
+                     AGY_HELPER_MODEL=config.get("helper_model", "gemini-3.5-flash-lite"))
+    # Reserve the socket before starting the child. Parallel CLI sessions each
+    # own a listener and never replace or restart a shared Manager service.
+    with socket.socket() as listener, tempfile.TemporaryFile() as log:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(128)
+        port = listener.getsockname()[1]
+        proxy = subprocess.Popen(
+            [str(python), "-m", "uvicorn", "agy_compat:app", "--fd", str(listener.fileno()),
+             "--no-access-log", "--log-level", "error"],
+            cwd=ROOT / "lib", env=proxy_env, pass_fds=(listener.fileno(),),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        listener.close()
+        client = None
+        old_handlers = {}
+        def terminate(signum, frame):
+            if client is not None and client.poll() is None:
+                client.send_signal(signum)
+            raise SystemExit(128 + signum)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            old_handlers[sig] = signal.signal(sig, terminate)
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for _ in range(100):
+                if proxy.poll() is not None:
+                    raise ValueError("Compatibility server failed to start; reinstall its Python dependencies.")
+                try:
+                    with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=0.5) as response:
+                        if json.load(response).get("status") == "ok":
+                            break
+                except (urllib.error.URLError, OSError):
+                    time.sleep(0.1)
+            else:
+                raise ValueError("Compatibility server startup timed out")
+            env["GEMINI_API_KEY"] = proxy_key
+            env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{port}"
+            client = subprocess.Popen([str(native), *args], env=env)
+            return client.wait()
+        finally:
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
+            if client is not None and client.poll() is None:
+                client.terminate()
+                try:
+                    client.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    client.kill()
+                    client.wait()
+            proxy.terminate()
+            try:
+                proxy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proxy.kill()
+                proxy.wait()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as exc:
+        sys.exit(f"agy: {exc}")
+    except KeyboardInterrupt:
+        sys.exit(130)

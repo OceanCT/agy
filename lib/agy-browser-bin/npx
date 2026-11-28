@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Adapt only agy's Chrome MCP auto-connect invocation to isolated Chrome."""
+import os
+import sys
+
+real_npx = os.environ.get("AGY_REAL_NPX", "/usr/local/bin/npx")
+args = sys.argv[1:]
+is_browser = any(arg.startswith("chrome-devtools-mcp@") for arg in args)
+auto_connect = any(arg in ("--autoConnect", "--auto-connect") for arg in args)
+env = dict(os.environ)
+if is_browser and auto_connect and env.get("AGY_BROWSER_MODE", "isolated") != "existing":
+    args = ["chrome-devtools-mcp@1.14.0" if arg.startswith("chrome-devtools-mcp@")
+            else arg for arg in args if arg not in ("--autoConnect", "--auto-connect")]
+    args += ["--isolated", "--headless", "--no-usage-statistics"]
+    env["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS"] = "1"
+os.execve(real_npx, [real_npx, *args], env)

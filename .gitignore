@@ -1,0 +1,10 @@
+bin/
+dist/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+config.json
+*api-key
+*.log

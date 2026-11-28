@@ -1,0 +1,7 @@
+{
+  "mode": "manager",
+  "base_url": "http://127.0.0.1:8045",
+  "api_key_file": "manager-api-key",
+  "model": "Gemini 4 Neon (High)",
+  "helper_model": "gemini-3.5-flash-lite"
+}
